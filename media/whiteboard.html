@@ -380,59 +380,124 @@ function dc(x){
 // AUTO-SAVE — BUG FIX: strip image src before saving to stay
 // under sessionStorage's ~5 MB quota; restore src from live objs.
 // ════════════════════════════════════════════════
-const SAVE_KEY='doodleit_board';
+// ════════════════════════════════════════════════
+// PERSISTENCE
+// Metadata is stored in localStorage; image data is stored in IndexedDB.
+// This avoids the ~5 MB Web Storage quota and keeps inserted images after reload.
+// ════════════════════════════════════════════════
+const SAVE_KEY='doodleit_board_v2';
+const IMG_DB='doodleit_images_v1';
+const IMG_STORE='images';
 let saveTimer=null;
 const saveBadge=document.getElementById('save-badge');
+let dbPromise=null;
+
+function openImageDB(){
+  if(!('indexedDB' in window)) return Promise.resolve(null);
+  if(dbPromise)return dbPromise;
+  dbPromise=new Promise(resolve=>{
+    try{
+      const req=indexedDB.open(IMG_DB,1);
+      req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains(IMG_STORE))req.result.createObjectStore(IMG_STORE);};
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>{console.warn('IndexedDB unavailable:',req.error);resolve(null);};
+    }catch(e){console.warn('IndexedDB unavailable:',e);resolve(null);}
+  });
+  return dbPromise;
+}
+function idbPut(key,value){
+  return openImageDB().then(db=>{
+    if(!db)return false;
+    return new Promise(resolve=>{
+      try{
+        const tx=db.transaction(IMG_STORE,'readwrite');
+        tx.objectStore(IMG_STORE).put(value,key);
+        tx.oncomplete=()=>resolve(true);tx.onerror=()=>resolve(false);tx.onabort=()=>resolve(false);
+      }catch(e){resolve(false);}
+    });
+  });
+}
+function idbGet(key){
+  return openImageDB().then(db=>{
+    if(!db)return null;
+    return new Promise(resolve=>{
+      try{
+        const tx=db.transaction(IMG_STORE,'readonly');
+        const req=tx.objectStore(IMG_STORE).get(key);
+        req.onsuccess=()=>resolve(req.result||null);req.onerror=()=>resolve(null);
+      }catch(e){resolve(null);}
+    });
+  });
+}
+function idbDelete(key){
+  return openImageDB().then(db=>{
+    if(!db)return;
+    try{db.transaction(IMG_STORE,'readwrite').objectStore(IMG_STORE).delete(key);}catch(e){}
+  });
+}
 
 function autoSave(){
   clearTimeout(saveTimer);
   saveBadge.textContent='Saving…';
   saveBadge.classList.remove('saved');
-  saveTimer=setTimeout(()=>{
+  saveTimer=setTimeout(async()=>{
     try{
-      // Strip base64 image data before saving — replace with a placeholder.
-      // The live DOM still holds the images; they survive within the same session
-      // via the in-memory `objs` array. On hard reload the images will be gone
-      // (they were never persisted), but everything else restores fine.
-      const safeObjs=objs.map(o=>{
-        if(o.type==='img') return {...o, src:'__img__'};
-        return o;
-      });
-      const data=JSON.stringify({
-        v:1,
-        objs:safeObjs,
-        strokes,
-        SC,TX,TY,
-        pCol,pSz,pOp,
-        isDark,
-        boardName: document.getElementById('bname').value,
-        ts: Date.now()
-      });
-      sessionStorage.setItem(SAVE_KEY,data);
+      const safeObjs=objs.map(o=>o.type==='img'?{...o,src:'__idb__'}:{...o});
+      const data={
+        v:2,objs:safeObjs,strokes:dc(strokes),SC,TX,TY,pCol,pSz,pOp,isDark,
+        boardName:document.getElementById('bname').value,ts:Date.now()
+      };
+      localStorage.setItem(SAVE_KEY,JSON.stringify(data));
+
+      // Persist the actual image strings separately.
+      const imageWrites=objs.filter(o=>o.type==='img'&&typeof o.src==='string'&&o.src)
+        .map(o=>idbPut(o.id,o.src));
+      await Promise.all(imageWrites);
+
       saveBadge.textContent='✓ Saved';
       saveBadge.classList.add('saved');
     }catch(e){
-      saveBadge.textContent='Save failed';
+      // If localStorage is unavailable, the app still remains usable in memory.
       console.warn('Auto-save failed:',e);
+      saveBadge.textContent='Save failed';
     }
-  },600);
+  },350);
 }
 
-function loadSaved(){
+async function loadSaved(){
   try{
-    const raw=sessionStorage.getItem(SAVE_KEY);
+    let raw=localStorage.getItem(SAVE_KEY);
+    // Backward compatibility with the previous sessionStorage version.
+    if(!raw)raw=sessionStorage.getItem('doodleit_board');
     if(!raw)return false;
     const data=JSON.parse(raw);
     if(!data||!data.v)return false;
-    // Filter out images whose src was stripped (they can't be restored after reload)
-    objs=(data.objs||[]).filter(o=>!(o.type==='img'&&o.src==='__img__'));
+
+    const savedObjs=data.objs||[];
+    const loaded=[];
+    for(const o of savedObjs){
+      if(o.type==='img' && (o.src==='__idb__'||o.src==='__img__')){
+        const src=await idbGet(o.id);
+        if(src)loaded.push({...o,src});
+        // Old v1 images were deliberately stripped and cannot be recovered.
+      }else loaded.push(o);
+    }
+    objs=loaded;
     strokes=data.strokes||[];
-    SC=data.SC||1;TX=data.TX||0;TY=data.TY||0;
-    pCol=data.pCol||'#1a1a1a';pSz=data.pSz||3;pOp=data.pOp||1;
-    isDark=data.isDark||false;
+    SC=Number.isFinite(data.SC)?data.SC:1;
+    TX=Number.isFinite(data.TX)?data.TX:0;
+    TY=Number.isFinite(data.TY)?data.TY:0;
+    pCol=data.pCol||'#1a1a1a';
+    pSz=Number.isFinite(data.pSz)?data.pSz:3;
+    pOp=Number.isFinite(data.pOp)?data.pOp:1;
+    isDark=!!data.isDark;
     if(data.boardName)document.getElementById('bname').value=data.boardName;
+
     const allIds=[...objs.map(o=>o.id),...strokes.map(s=>s.id)];
-    allIds.forEach(id=>{const num=parseInt((id||'').replace('o',''));if(!isNaN(num)&&num>=oid)oid=num+1;});
+    allIds.forEach(id=>{
+      const num=parseInt(String(id||'').replace(/^o/,''),10);
+      if(Number.isFinite(num)&&num>=oid)oid=num+1;
+    });
     return true;
   }catch(e){
     console.warn('Load failed:',e);
@@ -756,6 +821,7 @@ function deselStroke(id){const g=document.getElementById('sk-'+id);if(g)g.style.
 function dragObjs(e){
   let moved=false;
   dragging=true;dSX=e.clientX;dSY=e.clientY;dSnap={};
+  try{e.currentTarget.setPointerCapture(e.pointerId);}catch(err){}
   selIds.forEach(id=>{
     const o=objs.find(x=>x.id===id);if(o)dSnap[id]={x:o.x,y:o.y};
     const st=strokes.find(x=>x.id===id);
@@ -785,6 +851,7 @@ function startStrokeDrag(e,s){
   if(tool!=='sel')return;e.stopPropagation();
   if(!selIds.has(s.id))selStroke(s,e.shiftKey);
   dragging=true;dSX=e.clientX;dSY=e.clientY;
+  try{e.currentTarget.setPointerCapture(e.pointerId);}catch(err){}
   let moved=false;
   const snap={};
   selIds.forEach(id=>{
@@ -1280,37 +1347,123 @@ document.getElementById('theme-chk').addEventListener('change',function(){
 // ════════════════════════════════════════════════
 document.getElementById('exp-btn').addEventListener('click',async()=>{
   toast('Exporting…');
-  // Wait for web fonts so canvas text renders in Caveat, not fallback
-  try{ await document.fonts.ready; } catch(e){}
-  await new Promise(r=>setTimeout(r,80));
+  try{await document.fonts.ready;}catch(e){}
+  await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+
   try{
-    const vw=vp.clientWidth,vh=vp.clientHeight,off=document.createElement('canvas');off.width=vw;off.height=vh;const cx=off.getContext('2d');
-    cx.fillStyle=isDark?'#13121f':'#f0eff5';cx.fillRect(0,0,vw,vh);
-    const dot1=isDark?'#28264a':'#b8b4d8',dot2=isDark?'#1e1c38':'#d4d0ee',gs=28*SC;
-    const ox2=((TX%gs)+gs)%gs,oy2=((TY%gs)+gs)%gs;
-    for(let x=ox2-gs;x<vw+gs;x+=gs)for(let y=oy2-gs;y<vh+gs;y+=gs){cx.fillStyle=dot1;cx.beginPath();cx.arc(x,y,1.8,0,Math.PI*2);cx.fill();cx.fillStyle=dot2;cx.beginPath();cx.arc(x+gs/2,y+gs/2,1,0,Math.PI*2);cx.fill();}
+    const vw=Math.max(1,vp.clientWidth),vh=Math.max(1,vp.clientHeight);
+    const off=document.createElement('canvas');off.width=vw;off.height=vh;
+    const cx=off.getContext('2d');
+    if(!cx)throw new Error('Canvas is not available');
+
+    // Draw exactly what is visible in the viewport.
+    cx.fillStyle=isDark?'#1a1a1a':'#eeedf5';cx.fillRect(0,0,vw,vh);
+    const gs=28*SC;
+    const ox=((TX%gs)+gs)%gs,oy=((TY%gs)+gs)%gs;
+    for(let x=ox-gs;x<vw+gs;x+=gs){
+      for(let y=oy-gs;y<vh+gs;y+=gs){
+        cx.fillStyle=isDark?'#333333':'#b8b4d8';
+        cx.beginPath();cx.arc(x,y,1.8,0,Math.PI*2);cx.fill();
+        cx.fillStyle=isDark?'#2a2a2a':'#d4d0ee';
+        cx.beginPath();cx.arc(x+gs/2,y+gs/2,1,0,Math.PI*2);cx.fill();
+      }
+    }
+
+    // Strokes live in board coordinates, so transform them once.
     cx.save();cx.translate(TX,TY);cx.scale(SC,SC);
     strokes.forEach(s=>{
-      cx.globalAlpha=parseFloat(s.op)||1;cx.strokeStyle=s.col;cx.fillStyle=s.col;cx.lineCap='round';cx.lineJoin='round';cx.lineWidth=parseFloat(s.sw)||2;
-      if(s.type==='pen'&&s.pts&&s.pts.length>=2){cx.beginPath();cx.moveTo(s.pts[0][0],s.pts[0][1]);for(let i=0;i<s.pts.length-1;i++){const p0=s.pts[Math.max(i-1,0)],p1=s.pts[i],p2=s.pts[i+1],p3=s.pts[Math.min(i+2,s.pts.length-1)];cx.bezierCurveTo(p1[0]+(p2[0]-p0[0])/6,p1[1]+(p2[1]-p0[1])/6,p2[0]-(p3[0]-p1[0])/6,p2[1]-(p3[1]-p1[1])/6,p2[0],p2[1]);}cx.stroke();}
-      else if(s.type==='line'){const ang=Math.atan2(s.y2-s.y1,s.x2-s.x1),hs=Math.max(14,(parseFloat(s.sw)||2)*6);const shaftEndX=s.x2-hs*0.7*Math.cos(ang);const shaftEndY=s.y2-hs*0.7*Math.sin(ang);cx.beginPath();cx.moveTo(s.x1,s.y1);cx.lineTo(shaftEndX,shaftEndY);cx.stroke();cx.beginPath();cx.moveTo(s.x2,s.y2);cx.lineTo(s.x2-hs*Math.cos(ang-.5),s.y2-hs*Math.sin(ang-.5));cx.lineTo(s.x2-hs*Math.cos(ang+.5),s.y2-hs*Math.sin(ang+.5));cx.closePath();cx.fill();}
+      cx.globalAlpha=Number.isFinite(+s.op)?+s.op:1;
+      cx.strokeStyle=s.col;cx.fillStyle=s.col;cx.lineCap='round';cx.lineJoin='round';
+      cx.lineWidth=Number.isFinite(+s.sw)?+s.sw:2;
+      if(s.type==='pen'&&s.pts&&s.pts.length>=2){
+        cx.beginPath();cx.moveTo(s.pts[0][0],s.pts[0][1]);
+        for(let i=0;i<s.pts.length-1;i++){
+          const p0=s.pts[Math.max(i-1,0)],p1=s.pts[i],p2=s.pts[i+1],p3=s.pts[Math.min(i+2,s.pts.length-1)];
+          cx.bezierCurveTo(
+            p1[0]+(p2[0]-p0[0])/6,p1[1]+(p2[1]-p0[1])/6,
+            p2[0]-(p3[0]-p1[0])/6,p2[1]-(p3[1]-p1[1])/6,p2[0],p2[1]
+          );
+        }
+        cx.stroke();
+      }else if(s.type==='pen'&&s.pts&&s.pts.length===1){
+        cx.beginPath();cx.arc(s.pts[0][0],s.pts[0][1],Math.max(.5,(+s.sw||2)/2),0,Math.PI*2);cx.fill();
+      }else if(s.type==='line'){
+        const ang=Math.atan2(s.y2-s.y1,s.x2-s.x1),hs=Math.max(14,(+s.sw||2)*6);
+        const ex=s.x2-hs*.7*Math.cos(ang),ey=s.y2-hs*.7*Math.sin(ang);
+        cx.beginPath();cx.moveTo(s.x1,s.y1);cx.lineTo(ex,ey);cx.stroke();
+        cx.beginPath();cx.moveTo(s.x2,s.y2);
+        cx.lineTo(s.x2-hs*Math.cos(ang-.5),s.y2-hs*Math.sin(ang-.5));
+        cx.lineTo(s.x2-hs*Math.cos(ang+.5),s.y2-hs*Math.sin(ang+.5));
+        cx.closePath();cx.fill();
+      }
     });
-    cx.restore();cx.globalAlpha=1;
-    const vpR=vp.getBoundingClientRect();
-    for(const obj of objs){
-      const el=document.getElementById('ob-'+obj.id);if(!el)continue;
-      const r=el.getBoundingClientRect();const ex=r.left-vpR.left,ey=r.top-vpR.top,ew=r.width,eh=r.height;
-      if(obj.type==='sticky'){cx.save();cx.shadowColor='rgba(0,0,0,.18)';cx.shadowBlur=8;cx.shadowOffsetY=3;cx.fillStyle=obj.bg;_rrect(cx,ex,ey,ew,eh,8);cx.fill();cx.restore();cx.save();cx.fillStyle=obj.tc;cx.font=`600 ${Math.round((obj.fs||16)*SC)}px 'Caveat',cursive`;const lns=(obj.text||'').split('\n'),lh=Math.round((obj.fs||16)*SC*1.6);lns.forEach((l,i)=>cx.fillText(l,ex+9*SC,ey+26*SC+i*lh));cx.restore();}
-      else if(obj.type==='shape'){const sw=(obj.sw||2)*SC,sc2=obj.sc||pCol,fc=obj.fc||'none';cx.save();cx.strokeStyle=sc2;cx.lineWidth=sw;cx.lineJoin='round';cx.fillStyle=fc==='none'?'rgba(0,0,0,0)':fc;const p=sw+2;cx.beginPath();if(obj.shape==='rect'){_rrect(cx,ex+p,ey+p,ew-p*2,eh-p*2,6*SC);}else if(obj.shape==='circle'){cx.ellipse(ex+ew/2,ey+eh/2,Math.max(1,ew/2-p),Math.max(1,eh/2-p),0,0,Math.PI*2);}else if(obj.shape==='tri'){cx.moveTo(ex+ew/2,ey+p);cx.lineTo(ex+ew-p,ey+eh-p);cx.lineTo(ex+p,ey+eh-p);cx.closePath();}else if(obj.shape==='diamond'){cx.moveTo(ex+ew/2,ey+p);cx.lineTo(ex+ew-p,ey+eh/2);cx.lineTo(ex+ew/2,ey+eh-p);cx.lineTo(ex+p,ey+eh/2);cx.closePath();}else if(obj.shape==='star'){const scx=ex+ew/2,scy=ey+eh/2,ro=Math.min(ew,eh)/2-p,ri=ro*.42;for(let i=0;i<10;i++){const a=i*Math.PI/5-Math.PI/2,r2=i%2?ri:ro;i===0?cx.moveTo(scx+r2*Math.cos(a),scy+r2*Math.sin(a)):cx.lineTo(scx+r2*Math.cos(a),scy+r2*Math.sin(a));}cx.closePath();}else if(obj.shape==='hex'){const hcx=ex+ew/2,hcy=ey+eh/2,hr=Math.min(ew,eh)/2-p;for(let i=0;i<6;i++){const a=i*Math.PI/3-Math.PI/6;i===0?cx.moveTo(hcx+hr*Math.cos(a),hcy+hr*Math.sin(a)):cx.lineTo(hcx+hr*Math.cos(a),hcy+hr*Math.sin(a));}cx.closePath();}
-      else if(obj.shape==='arrow'){const mid=ey+eh/2;const sTop=mid-eh*0.15,sBot=mid+eh*0.15,hS=ex+ew*0.52,tip=ex+ew-p,hTop=ey+p,hBot=ey+eh-p,sL=ex+p;cx.moveTo(sL,sTop);cx.lineTo(hS,sTop);cx.lineTo(hS,hTop);cx.lineTo(tip,mid);cx.lineTo(hS,hBot);cx.lineTo(hS,sBot);cx.lineTo(sL,sBot);cx.closePath();}
-      else{_rrect(cx,ex+p,ey+p,ew-p*2,eh-p*2,6*SC);}
-      if(fc!=='none')cx.fill();cx.stroke();cx.restore();}
-      else if(obj.type==='text'){if(!(obj.text||'').trim())continue;cx.save();cx.fillStyle=obj.col||pCol;cx.font=`600 ${Math.round((obj.fs||20)*SC)}px 'Caveat',cursive`;const lns=(obj.text||'').split('\n'),lh=Math.round((obj.fs||20)*SC*1.4);lns.forEach((l,i)=>cx.fillText(l,ex+4,ey+lh+i*lh));cx.restore();}
-      else if(obj.type==='img'){const imgEl=el.querySelector('img');if(imgEl&&imgEl.complete&&imgEl.naturalWidth>0){cx.save();cx.beginPath();_rrect(cx,ex,ey,ew,eh,8);cx.clip();cx.drawImage(imgEl,ex,ey,ew,eh);cx.restore();}}
+    cx.restore();
+
+    // Objects use board coordinates too. Do not use getBoundingClientRect(),
+    // because that already includes the board transform and would double-transform.
+    const exportObjs=[...objs].sort((a,b)=>(a.z||0)-(b.z||0));
+    for(const obj of exportObjs){
+      const ex=obj.x*SC+TX,ey=obj.y*SC+TY,ew=obj.w*SC,eh=obj.h*SC;
+      if(ex>vw||ey>vh||ex+ew<0||ey+eh<0)continue;
+
+      if(obj.type==='sticky'){
+        cx.save();cx.shadowColor='rgba(0,0,0,.18)';cx.shadowBlur=8;cx.shadowOffsetY=3;
+        cx.fillStyle=obj.bg;_rrect(cx,ex,ey,ew,eh,8);cx.fill();cx.restore();
+        cx.save();cx.fillStyle=obj.tc;
+        const fs=(obj.fs||16)*SC;cx.font=`600 ${Math.round(fs)}px 'Caveat',cursive`;
+        const lns=(obj.text||'').split('\n'),lh=fs*1.6;
+        lns.forEach((l,i)=>cx.fillText(l,ex+9*SC,ey+26*SC+i*lh));cx.restore();
+      }else if(obj.type==='shape'){
+        const sw=(obj.sw||2)*SC,sc2=obj.sc||pCol,fc=obj.fc||'none';
+        cx.save();cx.strokeStyle=sc2;cx.lineWidth=sw;cx.lineJoin='round';
+        cx.fillStyle=fc==='none'?'rgba(0,0,0,0)':fc;
+        const p=sw+2;cx.beginPath();
+        if(obj.shape==='rect')_rrect(cx,ex+p,ey+p,ew-p*2,eh-p*2,6*SC);
+        else if(obj.shape==='circle')cx.ellipse(ex+ew/2,ey+eh/2,Math.max(1,ew/2-p),Math.max(1,eh/2-p),0,0,Math.PI*2);
+        else if(obj.shape==='tri'){cx.moveTo(ex+ew/2,ey+p);cx.lineTo(ex+ew-p,ey+eh-p);cx.lineTo(ex+p,ey+eh-p);cx.closePath();}
+        else if(obj.shape==='diamond'){cx.moveTo(ex+ew/2,ey+p);cx.lineTo(ex+ew-p,ey+eh/2);cx.lineTo(ex+ew/2,ey+eh-p);cx.lineTo(ex+p,ey+eh/2);cx.closePath();}
+        else if(obj.shape==='star'){
+          const scx=ex+ew/2,scy=ey+eh/2,ro=Math.min(ew,eh)/2-p,ri=ro*.42;
+          for(let i=0;i<10;i++){const a=i*Math.PI/5-Math.PI/2,r=i%2?ri:ro;i===0?cx.moveTo(scx+r*Math.cos(a),scy+r*Math.sin(a)):cx.lineTo(scx+r*Math.cos(a),scy+r*Math.sin(a));}
+          cx.closePath();
+        }else if(obj.shape==='hex'){
+          const hcx=ex+ew/2,hcy=ey+eh/2,hr=Math.min(ew,eh)/2-p;
+          for(let i=0;i<6;i++){const a=i*Math.PI/3-Math.PI/6;i===0?cx.moveTo(hcx+hr*Math.cos(a),hcy+hr*Math.sin(a)):cx.lineTo(hcx+hr*Math.cos(a),hcy+hr*Math.sin(a));}
+          cx.closePath();
+        }else if(obj.shape==='arrow'){
+          const mid=ey+eh/2,sTop=mid-eh*.15,sBot=mid+eh*.15,hS=ex+ew*.52,tip=ex+ew-p,hTop=ey+p,hBot=ey+eh-p,sL=ex+p;
+          cx.moveTo(sL,sTop);cx.lineTo(hS,sTop);cx.lineTo(hS,hTop);cx.lineTo(tip,mid);
+          cx.lineTo(hS,hBot);cx.lineTo(hS,sBot);cx.lineTo(sL,sBot);cx.closePath();
+        }else{
+          _rrect(cx,ex+p,ey+p,ew-p*2,eh-p*2,6*SC);
+        }
+        if(fc!=='none')cx.fill();cx.stroke();cx.restore();
+      }else if(obj.type==='text'){
+        if(!(obj.text||'').trim())continue;
+        cx.save();cx.fillStyle=obj.col||pCol;
+        const fs=(obj.fs||20)*SC;cx.font=`600 ${Math.round(fs)}px 'Caveat',cursive`;
+        const lns=(obj.text||'').split('\n'),lh=fs*1.4;
+        lns.forEach((l,i)=>cx.fillText(l,ex+4*SC,ey+lh+i*lh));cx.restore();
+      }else if(obj.type==='img'){
+        const imgEl=document.getElementById('ob-'+obj.id)?.querySelector('img');
+        if(imgEl){
+          try{if(imgEl.decode)await imgEl.decode();}catch(e){}
+          if(imgEl.naturalWidth>0){
+            cx.save();_rrect(cx,ex,ey,ew,eh,8);cx.clip();cx.drawImage(imgEl,ex,ey,ew,eh);cx.restore();
+          }
+        }
+      }
     }
-    const a=document.createElement('a');a.download='doodleit-'+Date.now()+'.png';a.href=off.toDataURL('image/png');a.click();toast('Exported!');
-  }catch(err){console.error(err);toast('Export failed: '+err.message);}
+
+    const a=document.createElement('a');
+    a.download='doodleit-'+Date.now()+'.png';
+    a.href=off.toDataURL('image/png');a.click();
+    toast('Exported!');
+  }catch(err){
+    console.error(err);toast('Export failed: '+err.message);
+  }
 });
+
 function _rrect(cx,x,y,w,h,r){cx.beginPath();cx.moveTo(x+r,y);cx.lineTo(x+w-r,y);cx.quadraticCurveTo(x+w,y,x+w,y+r);cx.lineTo(x+w,y+h-r);cx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);cx.lineTo(x+r,y+h);cx.quadraticCurveTo(x,y+h,x,y+h-r);cx.lineTo(x,y+r);cx.quadraticCurveTo(x,y,x+r,y);cx.closePath();}
 
 // ════════════════════════════════════════════════
@@ -1367,7 +1520,7 @@ document.addEventListener('keydown',e=>{
         const el=document.getElementById('ob-'+id);if(el)el.remove();
       }
     });
-    selIds.clear();saveH();autoSave();return;
+    selIds.clear();activeTextTarget=null;saveH();autoSave();return;
   }
   if(e.key==='Escape'){clearSel();return;}
   if(penDn||lineDn||eraserDn)return;
@@ -1399,7 +1552,8 @@ function toast(msg){const el=document.getElementById('toast');el.textContent=msg
 // ════════════════════════════════════════════════
 // INIT
 // ════════════════════════════════════════════════
-const restored=loadSaved();
+(async function init(){
+const restored=await loadSaved();
 if(restored){
   document.documentElement.setAttribute('data-theme',isDark?'dark':'light');
   document.getElementById('theme-chk').checked=!isDark;
@@ -1427,6 +1581,7 @@ if(restored){
   applyT();saveH();updDot();
 }
 setTool('sel');
+})(); 
 </script>
 </body>
 </html>
