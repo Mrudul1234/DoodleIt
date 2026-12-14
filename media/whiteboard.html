@@ -299,6 +299,12 @@ body{-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms!important;animation-delay:0s!important;transition-duration:.01ms!important;}
 }
+
+/* ═══ Eased pan/zoom, theme cross-fade, object entrance ═══ */
+body.ready #board.eased{transition:transform .26s var(--ease);}
+@keyframes obIn{0%{opacity:0;transform:scale(.82) translateY(8px)}60%{opacity:1;transform:scale(1.03)}100%{opacity:1;transform:none}}
+.ob.ob-in{animation:obIn .45s var(--ease);transform-origin:50% 50%;}
+::view-transition-old(root),::view-transition-new(root){animation-duration:.55s;animation-timing-function:var(--ease);}
 </style>
 </head>
 <body>
@@ -618,6 +624,7 @@ function buildGrid(){
 // TRANSFORM
 // ════════════════════════════════════════════════
 function applyT(){
+  board.classList.toggle('eased',!(hsDrag||vsDrag));
   board.style.transform=`translate(${n(TX)}px,${n(TY)}px) scale(${SC})`;
   document.getElementById('zv').textContent=Math.round(SC*100)+'%';
   updHScroll();updVScroll();
@@ -787,10 +794,13 @@ function autoGrow(ta,obj){
 // ════════════════════════════════════════════════
 // RENDER OBJECT
 // ════════════════════════════════════════════════
+const _seenObj=new Set();
 function renderObj(obj){
-  const old=document.getElementById('ob-'+obj.id);if(old)old.remove();
+  const old=document.getElementById('ob-'+obj.id);
+  const isNew=!old&&!_seenObj.has(obj.id)&&document.body.classList.contains('ready');
+  _seenObj.add(obj.id);if(old)old.remove();
   const el=document.createElement('div');
-  el.id='ob-'+obj.id;el.className='ob';el.dataset.id=obj.id;
+  el.id='ob-'+obj.id;el.className='ob'+(isNew?' ob-in':'');el.dataset.id=obj.id;
   el.style.cssText=`left:${n(obj.x)}px;top:${n(obj.y)}px;width:${n(obj.w)}px;height:${n(obj.h)}px;z-index:${obj.z||1};`;
 
   if(obj.type==='sticky'){
@@ -1421,6 +1431,7 @@ function remapAllColours(towardDark){
 }
 
 document.getElementById('theme-chk').addEventListener('change',function(){
+  const _run=()=>{
   const goingDark=!this.checked;
   remapAllColours(goingDark);
   isDark=goingDark;
@@ -1435,6 +1446,9 @@ document.getElementById('theme-chk').addEventListener('change',function(){
   ol.innerHTML='';clearSel();objs.forEach(o=>renderObj(o));
   toast(isDark?'Dark mode':'Light mode');
   saveH();autoSave();
+  };
+  if(document.startViewTransition&&!matchMedia('(prefers-reduced-motion: reduce)').matches)document.startViewTransition(_run);
+  else _run();
 });
 
 // ════════════════════════════════════════════════
@@ -1674,6 +1688,7 @@ if(restored){
   applyT();saveH();updDot();
 }
 setTool('sel');
+requestAnimationFrame(()=>requestAnimationFrame(()=>document.body.classList.add('ready')));
 })(); 
 </script>
 <script src="https://cdn.jsdelivr.net/npm/motion@12.23.12/dist/motion.js"></script>
